@@ -1,0 +1,41 @@
+name: Extract uploaded source ZIP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract project ZIP at repository root
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          zips=( *.zip )
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "Tidak ada file ZIP di root repository."
+            exit 1
+          fi
+          zipfile="${zips[0]}"
+          mkdir -p .extract_tmp
+          unzip -q "$zipfile" -d .extract_tmp
+          root="$(find .extract_tmp -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          if [ -z "$root" ]; then root=".extract_tmp"; fi
+          cp -a "$root"/. .
+          rm -rf .extract_tmp
+          rm -f "$zipfile"
+
+      - name: Commit extracted project
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "Extract DBX Android project"
+          git push
