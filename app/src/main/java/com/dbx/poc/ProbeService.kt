@@ -4,9 +4,7 @@
 
 package com.dbx.poc
 
-import android.content.AttributionSource
 import android.content.Context
-import android.content.ContextWrapper
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -17,331 +15,349 @@ import android.os.Binder
 import android.os.Build
 import android.os.Parcel
 import android.os.Process
+import android.os.SystemClock
 import java.lang.reflect.InvocationTargetException
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.function.IntBinaryOperator
-import kotlin.math.abs
-import kotlin.math.exp
-import kotlin.math.max
 
-private const val CEIL = 29000f // langit-langit limiter (sekitar -1 dBFS)
-private const val ATT = 0.6f // kecepatan limiter menekan (per sampel)
+private const val SR = 48000
+private const val FRAMES = 480 // 10 ms per putaran
+private const val POLL = 25    // cek headset tiap 25 putaran (~250 ms)
 
-/** Satu thread rekam: membaca terus dan menaruh ke penyangga. Tidak pernah menahan mixer. */
-private class CaptureThread(
-    private val nama: String,
-    private val rec: AudioRecord,
-    private val ring: ShortRing,
-    private val chunk: Int,
-    private val gagal: AtomicInteger,
-    private val buang: AtomicInteger,
-    private val blocks: AtomicInteger,
-    private val zero: AtomicInteger,
-    private val onMati: (String) -> Unit
-) {
-    @Volatile private var alive = true
-    private val buf = ShortArray(chunk)
-    private val th = Thread({ loop() }, "cap-$nama")
+private fun clip16(x: Float): Short =
+    (if (x > 32767f) 32767f else if (x < -32768f) -32768f else x).toInt().toShort()
 
-    fun start() = th.start()
+private fun unwrap(e: Throwable): Throwable =
+    (e as? InvocationTargetException)?.targetException ?: e
 
-    private fun loop() {
-        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
-        var bad = 0
-        while (alive) {
-            var off = 0
-            while (alive && off < chunk) {
-                val r = rec.read(buf, off, chunk - off)
-                if (r > 0) {
-                    off += r
-                    bad = 0
-                } else if (r == 0) {
-                    Thread.sleep(2)
-                } else {
-                    gagal.incrementAndGet()
-                    bad++
-                    if (r == AudioRecord.ERROR_DEAD_OBJECT || bad > 100) {
-                        onMati("$nama mati (kode $r)")
-                        return
-                    }
-                    Thread.sleep(10)
-                }
+/** Rekaman stereo 48 kHz dari sink AudioPolicy; dibaca penuh satu blok per putaran. */
+private class SinkCap(private val rec: AudioRecord) {
+    val buf = ShortArray(FRAMES * 2)
+
+    /** @return false bila baca gagal (blok diisi senyap) */
+    fun fetch(): Boolean {
+        val n = FRAMES * 2
+        var off = 0
+        while (off < n) {
+            val r = rec.read(buf, off, n - off)
+            if (r <= 0) {
+                java.util.Arrays.fill(buf, off, n, 0.toShort())
+                return false
             }
-            if (alive && off >= chunk) {
-                blocks.incrementAndGet()
-                var nz = false
-                for (i in 0 until chunk) {
-                    if (buf[i].toInt() != 0) {
-                        nz = true
-                        break
-                    }
-                }
-                if (!nz) zero.incrementAndGet()
-                if (!ring.writeAll(buf, chunk)) buang.incrementAndGet()
-            }
+            off += r
         }
+        return true
     }
 
-    fun stopAndRelease() {
-        alive = false
+    fun close() {
         runCatching { rec.stop() }
-        runCatching { th.join(1500) }
         runCatching { rec.release() }
     }
 }
 
 /**
- * Feeder dengan pre-buffer dan toleransi jitter.
- * Tidak memangkas buffer pada ambang terlalu rendah; itu sebelumnya membuat audio
- * terpotong ketika variasi jadwal AudioRecord/AudioTrack hanya beberapa milidetik.
+ * Pintu mic untuk Master Rec. Hanya dua pilihan (mic headset / mic HP).
+ * Tidak ada headset terpasang -> MUTE (apa pun pilihannya).
+ * Dipakai hanya dari satu thread (thread Master Rec).
  */
-private class Feeder(
-    private val ring: ShortRing,
-    private val need: Int,
-    private val primeBlocks: Int = 3
-) {
-    private var primed = false
+private class MicGate(private val am: AudioManager, private val cands: IntArray) {
+    private var rec: AudioRecord? = null
+    private var devId = -1
+    private var broken = false
+    private var lastTry = 0L
+    private var srcUsed = -1
+    private var pk = 0
+    private var blk = 0
 
-    fun pull(dst: ShortArray, kosong: AtomicInteger, buang: AtomicInteger): Boolean {
-        var av = ring.available()
-        if (!primed) {
-            // Jangan menahan mixer saat mic belum mulai mengirim data.
-            if (av < need * primeBlocks) {
-                kosong.incrementAndGet()
-                return false
-            }
-            primed = true
+    @Volatile var state = "MUTE"
+        private set
+
+    /** Puncak sampel mic selama ~1 detik terakhir (0..32767). */
+    @Volatile var peak = 0
+        private set
+
+    /** Sistem Android membisukan rekaman mic kita (mis. aplikasi lain sedang merekam). */
+    @Volatile var silenced = false
+        private set
+
+    fun update(mode: Int, idx: Int) {
+        val dev = Hw.micTarget(am, mode, idx)
+        val want = dev?.id ?: -1
+        if (broken || want != devId) {
+            close()
+            devId = want
+            broken = false
+            lastTry = 0L
         }
-
-        if (av >= need * 12) {
-            val dropSamples = ((av - need * 8) / need) * need
-            if (dropSamples > 0) {
-                ring.drop(dropSamples)
-                buang.incrementAndGet()
-                av = ring.available()
+        if (dev == null) {
+            state = when {
+                Hw.outHeadset(am) == null -> "MUTE (headset tidak terpasang)"
+                mode == Hw.MIC_PHONE -> "MUTE (mic HP tidak ditemukan)"
+                else -> "MUTE (headset tanpa mic dan mic HP tidak ditemukan)"
             }
+            return
         }
-
-        // Toleransi sangat pendek untuk jitter pembacaan, tanpa menahan clock mixer.
-        val deadline = System.nanoTime() + 500_000L
-        while (av < need && System.nanoTime() < deadline) {
-            java.util.concurrent.locks.LockSupport.parkNanos(100_000L)
-            av = ring.available()
-        }
-        if (av >= need) {
-            ring.read(dst, need)
-            return true
-        }
-
-        kosong.incrementAndGet()
-        return false
-    }
-}
-
-/** Penulis monitor terpisah agar AudioTrack headset yang lambat tidak menahan mixer utama. */
-private class MonitorWriter(
-    private val track: AudioTrack,
-    private val dropped: AtomicInteger,
-    private val onError: (String) -> Unit
-) {
-    private val queue = ShortRing(FRAMES * 2 * 8)
-    @Volatile private var alive = true
-    private val block = ShortArray(FRAMES * 2)
-    private val worker = Thread({ loop() }, "dbx-monitor")
-
-    fun start() {
-        track.play()
-        worker.start()
-    }
-
-    fun submit(data: ShortArray): Boolean {
-        val ok = queue.writeAll(data, data.size)
-        if (!ok) dropped.incrementAndGet()
-        return ok
-    }
-
-    private fun loop() {
-        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
-        while (alive) {
-            val queued = queue.available()
-            if (queued >= block.size * 6) {
-                val trim = ((queued - block.size * 3) / block.size) * block.size
-                if (trim > 0) {
-                    queue.drop(trim)
-                    dropped.incrementAndGet()
-                }
-            }
-            var got = 0
-            while (alive && got < block.size) {
-                val n = queue.read(block, got, block.size - got)
-                if (n > 0) got += n
-                else java.util.concurrent.locks.LockSupport.parkNanos(400_000L)
-            }
-            if (!alive) break
-            var off = 0
-            while (alive && off < block.size) {
-                val w = track.write(block, off, block.size - off, AudioTrack.WRITE_BLOCKING)
-                if (w > 0) off += w
-                else if (w == 0) java.util.concurrent.locks.LockSupport.parkNanos(300_000L)
-                else {
-                    onError("monitor AudioTrack.write error $w")
-                    alive = false
-                }
+        if (rec == null) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastTry < 2000) return
+            lastTry = now
+            try {
+                rec = open(dev)
+                val cadangan = if (mode == Hw.MIC_HEADSET && dev.type == AudioDeviceInfo.TYPE_BUILTIN_MIC)
+                    " (headset tanpa mic -> mic HP)" else ""
+                state = "AKTIF: ${dev.productName} [${Hw.nama(dev.type)}] id ${dev.id}, alamat ${Hw.alamat(dev).ifEmpty { "-" }}, " +
+                    "sumber ${Hw.namaSumber(srcUsed)}$cadangan"
+            } catch (e: Throwable) {
+                state = "MUTE (gagal buka mic: ${unwrap(e)})"
             }
         }
     }
 
-    fun stopAndRelease() {
-        alive = false
-        runCatching { track.stop() }
-        runCatching { worker.join(1200) }
-        runCatching { track.release() }
+    /** Coba tiap sumber kandidat sampai satu berhasil; kegagalan semuanya dilaporkan. */
+    private fun open(dev: AudioDeviceInfo): AudioRecord {
+        val gagal = StringBuilder()
+        for (s in cands) {
+            try {
+                val r = openWith(dev, s)
+                srcUsed = s
+                return r
+            } catch (e: Throwable) {
+                gagal.append("${Hw.namaSumber(s)}: ${unwrap(e).message}; ")
+            }
+        }
+        throw IllegalStateException(if (gagal.isEmpty()) "tidak ada sumber mic" else gagal.toString())
+    }
+
+    private fun openWith(dev: AudioDeviceInfo, src: Int): AudioRecord {
+        // `src` dipilih service supaya TIDAK termasuk preset yang kita alihkan sendiri
+        val fmt = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(SR)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .build()
+        val minBuf = AudioRecord.getMinBufferSize(
+            SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+        )
+        val r = AudioRecord.Builder()
+            .setAudioSource(src)
+            .setAudioFormat(fmt)
+            .setBufferSizeInBytes(maxOf(minBuf, FRAMES * 2 * 4))
+            .build()
+        try {
+            if (r.state != AudioRecord.STATE_INITIALIZED) {
+                throw IllegalStateException("AudioRecord tidak terinisialisasi")
+            }
+            // tegas: bila perangkat yang dipilih tidak bisa dikunci, mic di-MUTE (bukan jatuh ke mic lain)
+            if (!r.setPreferredDevice(dev)) {
+                throw IllegalStateException("tidak bisa mengunci ke ${dev.productName}")
+            }
+            r.startRecording()
+            if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                throw IllegalStateException("startRecording tidak berjalan")
+            }
+        } catch (e: Throwable) {
+            runCatching { r.release() }
+            throw e
+        }
+        return r
+    }
+
+    fun read(out: ShortArray, n: Int) {
+        val r0 = rec
+        if (r0 == null) {
+            java.util.Arrays.fill(out, 0, n, 0.toShort())
+            peak = 0
+            return
+        }
+        var off = 0
+        while (off < n) {
+            val r = r0.read(out, off, n - off)
+            if (r <= 0) {
+                java.util.Arrays.fill(out, off, n, 0.toShort())
+                broken = true // perangkat hilang/rusak -> dibuka ulang oleh update()
+                state = "MUTE (baca mic gagal, kode $r; dibuka ulang)"
+                return
+            }
+            off += r
+        }
+        for (i in 0 until n) {
+            val a = Math.abs(out[i].toInt())
+            if (a > pk) pk = a
+        }
+        if (++blk >= 100) { // ~1 detik
+            peak = pk
+            pk = 0
+            blk = 0
+            if (Build.VERSION.SDK_INT >= 29) {
+                silenced = runCatching { r0.activeRecordingConfiguration?.isClientSilenced == true }
+                    .getOrDefault(false)
+            }
+        }
+    }
+
+    fun close() {
+        val r = rec ?: return
+        rec = null
+        runCatching { r.stop() }
+        runCatching { r.release() }
     }
 }
 
 /**
- * Penulis virtual-mic berjalan terpisah. Bila aplikasi siaran belum membuka mic dan AudioTrack
- * tertahan, thread mixer/monitor tetap berjalan; antrean virtual dibatasi dan dirapikan.
+ * Umpan Master Monitor dari isi Master Rec: audio internal + mic, realtime.
+ *  - Ada headset : (internal + mic) x volume monitor -> headset. Yang terdengar = yang dikirim ke Master Rec.
+ *  - Tanpa headset: internal saja ke speaker (jalur normal), mic TIDAK ikut (cegah umpan balik).
+ * Audio internal ditangkap dengan LOOP_BACK (tidak lagi keluar lewat jalur normal),
+ * jadi semua yang terdengar dari internal lewat kelas ini.
+ * Tulis non-blocking supaya thread Master Rec tidak tersendat. Dipakai hanya dari thread Master Rec.
  */
-private class TrackWriter(
-    private val track: AudioTrack,
-    private val dropped: AtomicInteger,
-    private val onError: (String) -> Unit
-) {
-    private val queue = ShortRing(FRAMES * 2 * 8)
-    @Volatile private var alive = true
-    private val block = ShortArray(FRAMES * 2)
-    private val worker = Thread({ loop() }, "dbx-virtual-mic")
+private class MonitorFeed(private val am: AudioManager) {
+    private var track: AudioTrack? = null
+    private var devId = Int.MIN_VALUE
+    private var lastTry = 0L
 
-    fun start() = worker.start()
+    var hasHeadset = false
+        private set
 
-    fun submit(data: ShortArray): Boolean {
-        val ok = queue.writeAll(data, data.size)
-        if (!ok) dropped.incrementAndGet()
-        return ok
-    }
+    @Volatile var state = "-"
+        private set
 
-    private fun loop() {
-        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
-        while (alive) {
-            var av = queue.available()
-            if (av >= block.size * 6) {
-                val dropSamples = ((av - block.size * 4) / block.size) * block.size
-                if (dropSamples > 0) {
-                    queue.drop(dropSamples)
-                    dropped.incrementAndGet()
-                }
-            }
-
-            var got = 0
-            while (alive && got < block.size) {
-                val n = queue.read(block, got, block.size - got)
-                if (n > 0) got += n
-                else java.util.concurrent.locks.LockSupport.parkNanos(400_000L)
-            }
-            if (!alive) break
-
-            var off = 0
-            while (alive && off < block.size) {
-                val w = track.write(block, off, block.size - off, AudioTrack.WRITE_BLOCKING)
-                if (w > 0) off += w
-                else if (w == 0) java.util.concurrent.locks.LockSupport.parkNanos(300_000L)
-                else {
-                    onError("virtual-mic AudioTrack.write error $w")
-                    alive = false
-                }
+    fun update() {
+        val dev = Hw.outHeadset(am)
+        hasHeadset = dev != null
+        val want = dev?.id ?: -1
+        if (want != devId) {
+            close()
+            devId = want
+            lastTry = 0L
+        }
+        if (track == null) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastTry < 2000) return
+            lastTry = now
+            val r = runCatching { build(dev) }
+            track = r.getOrNull()
+            state = when {
+                r.isFailure -> "GAGAL: ${r.exceptionOrNull()?.let { unwrap(it) }}"
+                dev != null -> "AKTIF -> ${dev.productName} [${Hw.nama(dev.type)}]"
+                else -> "SPEAKER (tanpa headset): internal saja"
             }
         }
     }
 
-    fun stopAndRelease() {
-        alive = false
-        runCatching { track.stop() }
-        runCatching { worker.join(1500) }
-        runCatching { track.release() }
+    private fun build(dev: AudioDeviceInfo?): AudioTrack {
+        // USAGE_UNKNOWN: tidak cocok dengan aturan internal (MEDIA/GAME) -> tidak jadi loop
+        val attr = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_UNKNOWN)
+            .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN)
+            .build()
+        val fmt = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(SR)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+            .build()
+        val minBuf = AudioTrack.getMinBufferSize(
+            SR, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
+        )
+        val t = AudioTrack.Builder()
+            .setAudioAttributes(attr)
+            .setAudioFormat(fmt)
+            .setBufferSizeInBytes(maxOf(minBuf, FRAMES * 4 * 3))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .build()
+        try {
+            if (t.state != AudioTrack.STATE_INITIALIZED) {
+                throw IllegalStateException("AudioTrack umpan monitor tidak terinisialisasi")
+            }
+            // tegas: suara mic hanya ke headset; bila tidak bisa dikunci, jangan diputar
+            if (dev != null && !t.setPreferredDevice(dev)) {
+                throw IllegalStateException("tidak bisa mengunci ke ${dev.productName}")
+            }
+            // bantalan 10 ms supaya tidak langsung underrun
+            t.write(ShortArray(FRAMES * 2), 0, FRAMES * 2)
+            t.play()
+        } catch (e: Throwable) {
+            runCatching { t.release() }
+            throw e
+        }
+        return t
+    }
+
+    fun write(buf: ShortArray) {
+        val t = track ?: return
+        if (t.write(buf, 0, buf.size, AudioTrack.WRITE_NON_BLOCKING) < 0) {
+            close()
+            devId = Int.MIN_VALUE // bangun ulang pada update() berikutnya
+            state = "terputus, membuka ulang"
+        }
+    }
+
+    fun close() {
+        val t = track ?: return
+        track = null
+        runCatching { t.stop() }
+        runCatching { t.release() }
     }
 }
 
+/** AudioAttributes berisi preset rekam (untuk aturan AudioMix tipe perekam, Android 12 ke bawah). */
+private fun presetAttr(src: Int): AudioAttributes {
+    val bc = AudioAttributes.Builder::class.java
+    val intT = Int::class.javaPrimitiveType
+    val b = AudioAttributes.Builder()
+    val m = runCatching { bc.getMethod("setCapturePreset", intT) }.getOrNull()
+        ?: bc.getMethod("setInternalCapturePreset", intT)
+    m.invoke(b, src)
+    return b.build()
+}
+
 /**
- * Berjalan di Shizuku UserService sebagai UID 0 dari Magisk Root, bukan di proses app.
- * Shizuku hanya menjadi kanal IPC; UID shell (2000) ditolak saat mulai routing.
+ * Berjalan di proses Shizuku (root / shell), BUKAN di proses app.
+ *
+ * Dua master:
+ *  - MASTER REC     -> disuntikkan sebagai "mic" HANYA ke aplikasi live (cocok per UID).
+ *                      = internal (semua aplikasi KECUALI aplikasi live) + mic (headset / HP)
+ *  - MASTER MONITOR -> ke headset: output aplikasi live + salinan realtime isi Master Rec
+ *                      (audio internal + mic), supaya penyanyi mendengar vokal dan musiknya sendiri.
+ *
  * code 1 = cek
- * code 2 = mulai MASTER; data = 12 int: idMic (0 = default), volInternal %, volMic %,
- *          uidSiaran (-1 = tidak ada), limiter (0/1), micAktif (0/1), semuaJenisSuara (0/1),
- *          caraTangkap (0 = policy, 1 = REMOTE_SUBMIX seperti DbxComp),
- *          sumberMic (0 = dikirim dari aplikasi lewat code 8, 1 = dibuka di proses ini),
- *          idMonitor (0 = pilih otomatis; id perangkat keluaran = monitor master), volMonitor %,
- *          UID aplikasi DBX (dikecualikan dari capture mic fisik untuk mencegah feedback).
- * code 8 = (satu arah) satu blok mic 10 ms dari aplikasi: byte-array 16-bit mono little-endian
- *          MASTER = Input 1 (audio internal, tanpa suara aplikasi siaran) + Input 2 (mic), dikirim ke jalur mic
+ * code 2 = mulai; data = 5 int (+1 opsional): modeMic (0 headset, 1 HP), uidLive, volInternal%, volMic%, volMonitor%,
+ *            presetRekam (hanya Android 12 ke bawah; 0 = otomatis)
+ *
+ * Android 13+  : Master Rec disuntik per-UID (MIX_ROLE_INJECTOR) -> hanya aplikasi live.
+ * Android 10-12: peran injektor belum ada; Master Rec disuntik per PRESET rekam
+ *                (MIC / CAMCORDER / ...), dipersempit ke preset yang dipakai aplikasi live.
  * code 3 = stop
- * code 4 = ubah saat berjalan; data = 4 int: volInternal %, volMic %, limiter, volMonitor %
- * code 5 = baca status & lampu (ringan, dipanggil berkali-kali per detik)
- * code 6 = diagnosa: pemutar aktif, perekam aktif, potongan dumpsys audio
- * code 7 = tes mic tanpa mix; data = 1 int: idMic
+ * code 4 = ubah saat berjalan; data = 4 int: volInternal%, volMic%, volMonitor%, modeMic
+ * code 5 = status
  */
 class ProbeService(private val ctx: Context?) : Binder() {
 
     constructor() : this(null)
 
-    private val cmdLock = Any()
-    private val tearLock = Any()
-
     private var policy: Any? = null
-    private var mix: Any? = null
+    private var recMix: Any? = null
     private var capMix: Any? = null
-    private var track: AudioTrack? = null
-    @Volatile private var virtualWriter: TrackWriter? = null
-    private var capInt: CaptureThread? = null
-    private var capMic: CaptureThread? = null
-    // Audio balik dari aplikasi broadcast: jalur monitor saja, tidak pernah masuk master/virtual mic.
-    private var capReturn: CaptureThread? = null
-    private var thread: Thread? = null
-    @Volatile private var appMic: ShortRing? = null
-    @Volatile private var monitor: MonitorWriter? = null
-    @Volatile private var volMon = 0.5f
-    private val pushBuf = ShortArray(FRAMES)
-
+    private var monMix: Any? = null
+    private var recTrack: AudioTrack? = null
+    private var recThread: Thread? = null
+    private var monThread: Thread? = null
     @Volatile private var playing = false
     @Volatile private var volInt = 1.0f
     @Volatile private var volMic = 1.0f
-    @Volatile private var limOn = true
-    @Volatile private var lastMsg = ""
-    @Volatile private var trackBuf = 0
-
-    // lampu: 0 in1 masuk, 1 in1 setelah volume, 2 in2 masuk, 3 in2 setelah volume, 4 master L, 5 master R
-    private val lv = Array(6) { AtomicInteger(0) }
-    private val grMin = AtomicInteger(1000) // gain limiter terendah (1000 = tidak menekan)
-
-    private val cUnder = AtomicInteger()
-    private val cIntEmpty = AtomicInteger()
-    private val cMicEmpty = AtomicInteger()
-    private val cDrop = AtomicInteger()
-    private val cFailInt = AtomicInteger()
-    private val cFailMic = AtomicInteger()
-    private val cBlkInt = AtomicInteger()
-    private val cZeroInt = AtomicInteger()
-    private val cBlkMic = AtomicInteger()
-    private val cZeroMic = AtomicInteger()
-    // Statistik antrean penulis monitor dan virtual-mic.
-    private val cMonitorDrop = AtomicInteger()
-    private val cVirtualDrop = AtomicInteger()
-    private val cFailReturn = AtomicInteger()
-    private val cBlkReturn = AtomicInteger()
-    private val cZeroReturn = AtomicInteger()
-    private val cReturnEmpty = AtomicInteger()
+    @Volatile private var volMon = 1.0f
+    @Volatile private var micMode = Hw.MIC_HEADSET
+    @Volatile private var micState = "-"
+    @Volatile private var monState = "-"
+    @Volatile private var feedState = "-"
+    @Volatile private var liveUid = -1
+    @Volatile private var micCands = intArrayOf(10, 6, 5, 1, 9)
+    @Volatile private var micPeak = 0
+    @Volatile private var micIdx = 0
+    @Volatile private var micSilenced = false
+    @Volatile private var presetAktif = IntArray(0)
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-        if (code == 8) {
-            pushMic(data)
-            return true
-        }
-        if (code == 5) {
-            reply?.writeNoException()
-            writeStatus(reply)
-            return true
-        }
-        if (code in 1..7) {
+        if (code in 1..5) {
             // anggap pemanggil = proses Shizuku sendiri, bukan app (cek izin MODIFY_AUDIO_ROUTING)
             val token = Binder.clearCallingIdentity()
             val hasil = try {
@@ -349,8 +365,7 @@ class ProbeService(private val ctx: Context?) : Binder() {
                     1 -> probe()
                     2 -> startMix(data)
                     4 -> setLive(data)
-                    6 -> diagnose()
-                    7 -> micTest(data)
+                    5 -> status()
                     else -> stopMix()
                 }
             } catch (e: Throwable) {
@@ -363,46 +378,6 @@ class ProbeService(private val ctx: Context?) : Binder() {
             return true
         }
         return super.onTransact(code, data, reply, flags)
-    }
-
-    /** Satu blok mic dari aplikasi (satu arah, berurutan, dari satu pengirim). */
-    private fun pushMic(data: Parcel) {
-        val r = appMic ?: return
-        val b = data.createByteArray() ?: return
-        if (b.size != FRAMES * 2) return
-        var nz = false
-        for (i in 0 until FRAMES) {
-            val v = ((b[2 * i + 1].toInt() shl 8) or (b[2 * i].toInt() and 0xFF)).toShort()
-            pushBuf[i] = v
-            if (v.toInt() != 0) nz = true
-        }
-        cBlkMic.incrementAndGet()
-        if (!nz) cZeroMic.incrementAndGet()
-        if (!r.writeAll(pushBuf, FRAMES)) cDrop.incrementAndGet()
-    }
-
-    private fun writeStatus(reply: Parcel?) {
-        if (reply == null) return
-        reply.writeInt(if (playing) 1 else 0)
-        for (i in 0 until 6) reply.writeInt(lv[i].getAndSet(0))
-        reply.writeInt(grMin.getAndSet(1000))
-        reply.writeInt(cUnder.get())
-        reply.writeInt(cIntEmpty.get())
-        reply.writeInt(cMicEmpty.get())
-        reply.writeInt(cDrop.get())
-        reply.writeInt(cFailInt.get())
-        reply.writeInt(cFailMic.get())
-        reply.writeInt(trackBuf)
-        reply.writeInt(cBlkInt.get())
-        reply.writeInt(cZeroInt.get())
-        reply.writeInt(cBlkMic.get())
-        reply.writeInt(cZeroMic.get())
-        reply.writeInt(cMonitorDrop.get())
-        reply.writeInt(cVirtualDrop.get())
-        reply.writeInt(cBlkReturn.get())
-        reply.writeInt(cZeroReturn.get())
-        reply.writeInt(cFailReturn.get())
-        reply.writeString(lastMsg)
     }
 
     private fun sh(cmd: String): String {
@@ -420,433 +395,120 @@ class ProbeService(private val ctx: Context?) : Binder() {
     private fun probe(): String {
         val sb = StringBuilder()
         sb.appendLine("uid proses = ${Process.myUid()}  (2000 = shell, 0 = root)")
-        sb.appendLine("Android SDK = ${Build.VERSION.SDK_INT}")
+        sb.appendLine("Android SDK = ${Build.VERSION.SDK_INT}  (13+: per-UID; 10-12: per-preset rekam)")
         sb.appendLine("HP = ${Build.MANUFACTURER} ${Build.MODEL}")
         sb.appendLine("Context dari Shizuku = ${if (ctx != null) "ada" else "TIDAK ADA"}")
-        sb.appendLine("Sedang berjalan = $playing")
         sb.appendLine()
         sb.appendLine("== id ==")
         sb.appendLine(sh("id"))
         return sb.toString()
     }
 
-    private fun unwrap(e: Throwable): Throwable =
-        (e as? InvocationTargetException)?.targetException ?: e
-
-    private val stratNama = arrayOf(
-        "identitas shell (cara DbxComp)",
-        "Builder biasa",
-        "Builder + context Shizuku",
-        "konstruktor lama",
-        "sumber MIC + identitas shell (khusus tes)"
-    )
-
-    private var shellCtx: Context? = null
-    private var shellCtxTried = false
-
-    /**
-     * Context tiruan beridentitas com.android.shell (Android 12+). Proses shell yang merekam tanpa
-     * identitas ini disenyapkan / ditolak sistem. Cara yang sama dipakai DbxComp (dan scrcpy).
-     */
-    private fun shellContext(): Context? {
-        if (shellCtxTried) return shellCtx
-        shellCtxTried = true
-        shellCtx = try {
-            val atClass = Class.forName("android.app.ActivityThread")
-            val curF = atClass.getDeclaredField("sCurrentActivityThread")
-            curF.isAccessible = true
-            var sys: Context? = null
-            val existing = curF.get(null)
-            if (existing != null) {
-                sys = runCatching {
-                    atClass.getDeclaredMethod("getSystemContext").invoke(existing) as Context
-                }.getOrNull()
-            }
-            if (sys == null) {
-                val ctor = atClass.getDeclaredConstructor()
-                ctor.isAccessible = true
-                val at = ctor.newInstance()
-                if (curF.get(null) == null) curF.set(null, at)
-                sys = atClass.getDeclaredMethod("getSystemContext").invoke(at) as Context
-            }
-            val base: Context = sys!!
-            object : ContextWrapper(base) {
-                override fun getPackageName(): String = "com.android.shell"
-                override fun getOpPackageName(): String = "com.android.shell"
-                override fun getAttributionSource(): AttributionSource =
-                    AttributionSource.Builder(Process.myUid()).setPackageName("com.android.shell").build()
-                override fun getApplicationContext(): Context = this
-            }
-        } catch (e: Throwable) {
-            null
-        }
-        return shellCtx
-    }
-
-    /**
-     * Buka mic dengan salah satu strategi.
-     * Sumber VOICE_PERFORMANCE (10) tidak ikut dialihkan aturan kita -> tidak ada umpan balik.
-     * Di bawah Android 10 dipakai sumber 0, dan preset 0 TIDAK dimasukkan ke aturan.
-     */
-    private fun openMic(deviceId: Int, audio: AudioManager, strat: Int, log: StringBuilder): AudioRecord {
-        val src = when {
-            strat == 4 -> 1
-            Build.VERSION.SDK_INT >= 29 -> 10
-            else -> 0
-        }
-        val minBuf = AudioRecord.getMinBufferSize(
-            SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
-        )
-        val bytes = maxOf(minBuf, FRAMES * 2 * 2)
-        val rec: AudioRecord = if (strat == 3) {
-            AudioRecord(src, SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bytes)
-        } else {
-            val fmt = AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(SR)
-                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                .build()
-            val b = AudioRecord.Builder()
-                .setAudioSource(src)
-                .setAudioFormat(fmt)
-                .setBufferSizeInBytes(bytes)
-            if (Build.VERSION.SDK_INT >= 30) {
-                b.setPrivacySensitive(false)
-            }
-            if (strat == 0 || strat == 4) {
-                if (Build.VERSION.SDK_INT < 31) {
-                    if (strat == 0) throw IllegalStateException("identitas shell hanya untuk Android 12+")
-                } else {
-                    val cx = shellContext() ?: throw IllegalStateException("context shell tidak bisa dibuat")
-                    b.setContext(cx)
-                }
-            } else if (strat == 2) {
-                val cx = ctx ?: throw IllegalStateException("context Shizuku tidak tersedia")
-                if (Build.VERSION.SDK_INT < 31) throw IllegalStateException("setContext butuh Android 12+")
-                b.setContext(cx)
-            }
-            b.build()
-        }
-        try {
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                throw IllegalStateException("AudioRecord tidak terinisialisasi")
-            }
-            if (deviceId != 0) {
-                val dev = audio.getDevices(AudioManager.GET_DEVICES_INPUTS)
-                    .firstOrNull { it.id == deviceId }
-                    ?: throw IllegalStateException("perangkat #$deviceId tidak ditemukan")
-                val ok = rec.setPreferredDevice(dev)
-                log.appendLine("       setPreferredDevice(${dev.productName}) = $ok")
-            }
-            rec.startRecording()
-            if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                throw IllegalStateException("startRecording tidak berjalan")
-            }
-        } catch (e: Throwable) {
-            runCatching { rec.release() }
-            throw e
-        }
-        return rec
-    }
-
-    /** Input 1 cara DbxComp: rekam REMOTE_SUBMIX (semua suara keluaran) dengan identitas shell. */
-    private fun openSubmix(log: StringBuilder): AudioRecord {
-        val minBuf = AudioRecord.getMinBufferSize(
-            SR, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT
-        )
-        val bytes = maxOf(minBuf, SR / 10 * 4) // >= 100 ms
-        val cx = if (Build.VERSION.SDK_INT >= 31) shellContext() else null
-        val rec: AudioRecord = if (cx != null) {
-            log.appendLine("       submix dengan identitas shell")
-            AudioRecord.Builder()
-                .setContext(cx)
-                .setAudioSource(8) // REMOTE_SUBMIX
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(SR)
-                        .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
-                        .build()
-                )
-                .setBufferSizeInBytes(bytes)
-                .build()
-        } else {
-            log.appendLine("       submix cara biasa (tanpa identitas shell)")
-            AudioRecord(8, SR, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT, bytes)
-        }
-        try {
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                throw IllegalStateException("REMOTE_SUBMIX tidak siap (ditolak sistem)")
-            }
-            rec.startRecording()
-            if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                throw IllegalStateException("startRecording submix tidak berjalan")
-            }
-        } catch (e: Throwable) {
-            runCatching { rec.release() }
-            throw e
-        }
-        return rec
-    }
-
-    /** Baca +-300 ms untuk tahu apakah mic benar-benar mengalirkan suara (puncak, jumlah sampel, status silenced). */
-    private fun measure(rec: AudioRecord): Triple<Int, Int, String> {
-        val b = ShortArray(FRAMES)
-        var peak = 0
-        var n = 0
-        val t0 = System.currentTimeMillis()
-        for (k in 0 until 30) {
-            val r = rec.read(b, 0, FRAMES)
-            if (r <= 0) break
-            n += r
-            for (i in 0 until r) {
-                val v = abs(b[i].toInt())
-                if (v > peak) peak = v
-            }
-            if (System.currentTimeMillis() - t0 > 800) break
-        }
-        var sil = "?"
-        if (Build.VERSION.SDK_INT >= 29) {
-            sil = runCatching { rec.activeRecordingConfiguration?.isClientSilenced.toString() }
-                .getOrDefault("?")
-        }
-        return Triple(peak, n, sil)
-    }
-
-    /** Coba beberapa cara membuka mic; pakai yang pertama yang benar-benar mengeluarkan suara. */
-    private fun openMicBest(deviceId: Int, audio: AudioManager, log: StringBuilder): AudioRecord {
-        var cadangan: AudioRecord? = null
-        for (s in 0..3) {
-            val rec = try {
-                openMic(deviceId, audio, s, log)
-            } catch (e: Throwable) {
-                log.appendLine("       mic strategi $s (${stratNama[s]}) gagal: ${unwrap(e)}")
-                continue
-            }
-            val (peak, n, sil) = measure(rec)
-            log.appendLine("       mic strategi $s (${stratNama[s]}): dibaca=$n puncak=$peak silenced=$sil")
-            if (n > 0 && peak > 0) {
-                cadangan?.let { c ->
-                    runCatching { c.stop() }
-                    runCatching { c.release() }
-                }
-                log.appendLine("       -> dipakai strategi $s")
-                return rec
-            }
-            if (cadangan == null) {
-                cadangan = rec
-            } else {
-                runCatching { rec.stop() }
-                runCatching { rec.release() }
-            }
-        }
-        val c = cadangan ?: throw IllegalStateException("semua strategi membuka mic gagal")
-        log.appendLine("       -> semua strategi senyap total; tetap memakai strategi pertama yang terbuka")
-        return c
-    }
-
-    /** Pilih keluaran fisik otomatis; utamakan headset kabel/USB agar jalur monitor tidak kembali ke submix. */
-    private fun pilihMonitorOtomatis(audio: AudioManager): android.media.AudioDeviceInfo? {
-        val outputs = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter {
-            it.type != AudioDeviceInfo.TYPE_REMOTE_SUBMIX &&
-                it.type != AudioDeviceInfo.TYPE_BUS &&
-                it.type != AudioDeviceInfo.TYPE_TELEPHONY
-        }
-        val prioritas = intArrayOf(
-            AudioDeviceInfo.TYPE_WIRED_HEADSET,
-            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-            AudioDeviceInfo.TYPE_USB_HEADSET,
-            AudioDeviceInfo.TYPE_USB_DEVICE,
-            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
-            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-        )
-        for (type in prioritas) {
-            val dev = outputs.firstOrNull { it.type == type }
-            if (dev != null) return dev
-        }
-        return outputs.firstOrNull()
-    }
-
-    /**
-     * Monitor: master dikeluarkan ke perangkat pilihan (headset) lewat jalur TETAP ke perangkat itu,
-     * sehingga tidak ikut ke submix. Penting di mode Submix karena Submix mematikan suara asli.
-     */
-    private fun openMonitor(audio: AudioManager, devId: Int, log: StringBuilder): MonitorWriter {
-        val dev = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.id == devId }
-            ?: throw IllegalStateException("perangkat keluaran #$devId tidak ditemukan")
-        val minBuf = AudioTrack.getMinBufferSize(
-            SR, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
-        )
-        val t = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(SR)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .build()
-            )
-            .setBufferSizeInBytes(maxOf(minBuf, FRAMES * 2 * 2 * 4))
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            .build()
-        val ok = t.setPreferredDevice(dev)
-        log.appendLine("       monitor: setPreferredDevice(${dev.productName}) = $ok")
-        if (!ok) {
-            t.release()
-            throw IllegalStateException("perangkat keluaran menolak")
-        }
-        val writer = MonitorWriter(t, cMonitorDrop) { fail(it); playing = false }
-        writer.start()
-        return writer
-    }
-
-    private fun clientUid(o: Any): Int =
-        runCatching { o.javaClass.getMethod("getClientUid").invoke(o) as Int }.getOrDefault(-1)
-
-    /** Daftar pemutar & perekam yang sedang aktif, supaya terlihat siapa yang lolos / siapa yang disenyapkan. */
-    private fun diagnose(): String {
-        val c = ctx ?: return "tidak ada context"
-        val am = c.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val pm = c.packageManager
-        fun pk(uid: Int): String =
-            runCatching { pm.getPackagesForUid(uid)?.joinToString(",") }.getOrNull() ?: "?"
-        val sb = StringBuilder()
-        sb.appendLine("sedang berjalan = $playing")
-        sb.appendLine()
-        sb.appendLine("== PEMUTAR AKTIF (usage 1=MEDIA 14=GAME 0=UNKNOWN 2=VOIP) ==")
-        val pl = am.activePlaybackConfigurations
-        if (pl.isEmpty()) sb.appendLine("(tidak ada; putar sesuatu dulu lalu ulangi)")
-        for (p in pl) {
-            val a = p.audioAttributes
-            val uid = clientUid(p)
-            sb.appendLine("uid $uid (${pk(uid)}) usage=${a.usage} content=${a.contentType} flags=${a.flags}")
-        }
-        sb.appendLine()
-        sb.appendLine("== PEREKAM AKTIF ==")
-        val rc = am.activeRecordingConfigurations
-        if (rc.isEmpty()) sb.appendLine("(tidak ada; mulai merekam di aplikasi siaran lalu ulangi)")
-        for (r in rc) {
-            val uid = clientUid(r)
-            val sil = if (Build.VERSION.SDK_INT >= 29) r.isClientSilenced.toString() else "?"
-            val dev = r.audioDevice
-            sb.appendLine(
-                "uid $uid (${pk(uid)}) sumber=${r.clientAudioSource} silenced=$sil " +
-                    "perangkat=${dev?.type}/${dev?.productName}"
-            )
-        }
-        sb.appendLine()
-        sb.appendLine("== dumpsys audio (baris terkait mix/policy) ==")
-        val baris = sh("dumpsys audio").lines()
-            .filter { l ->
-                val x = l.lowercase()
-                "mix" in x || "dynamic" in x || "policy" in x
-            }
-            .take(40)
-        if (baris.isEmpty()) sb.appendLine("(kosong)")
-        for (l in baris) sb.appendLine(l.trim().take(160))
-        return sb.toString()
-    }
-
-    /** Tes mic berbagai cara TANPA mix/policy: mengetahui apakah proses Shizuku boleh merekam sama sekali. */
-    private fun micTest(data: Parcel): String = synchronized(cmdLock) {
-        if (playing) return "Tes mic: tekan Stop dulu (tes dilakukan saat mix mati)."
-        val c = ctx ?: return "tidak ada context"
-        val audio = c.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val micId = if (data.dataAvail() >= 4) data.readInt() else 0
-        val sb = StringBuilder("TES MIC (tanpa policy/mix). Bicara atau tepuk keras selama tes.\n")
-        for (s in 0..4) {
-            sb.append("S$s ${stratNama[s]}: ")
-            try {
-                val rec = openMic(micId, audio, s, sb)
-                val (peak, n, sil) = measure(rec)
-                sb.appendLine("dibaca=$n puncak=$peak silenced=$sil")
-                runCatching { rec.stop() }
-                runCatching { rec.release() }
-            } catch (e: Throwable) {
-                sb.appendLine("GAGAL ${unwrap(e)}")
-            }
-        }
-        sb.appendLine("puncak 0 pada semua = senyap total (disenyapkan sistem / mic tertutup).")
-        return sb.toString()
-    }
-
     private fun setLive(data: Parcel): String {
-        if (data.dataAvail() >= 8) {
+        if (data.dataAvail() >= 16) {
             volInt = data.readInt().coerceIn(0, 400) / 100f
             volMic = data.readInt().coerceIn(0, 400) / 100f
-        }
-        if (data.dataAvail() >= 4) {
-            limOn = data.readInt() != 0
-        }
-        if (data.dataAvail() >= 4) {
-            volMon = data.readInt().coerceIn(0, 300) / 100f
+            volMon = data.readInt().coerceIn(0, 400) / 100f
+            micMode = if (data.readInt() == Hw.MIC_PHONE) Hw.MIC_PHONE else Hw.MIC_HEADSET
+            if (data.dataAvail() >= 4) micIdx = data.readInt().coerceAtLeast(0)
         }
         return "ok"
     }
 
-    private fun fail(msg: String) {
-        lastMsg = msg
+    private fun status(): String {
+        val c = ctx
+        val am = c?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val hs = am?.let { Hw.outHeadset(it) }
+        return buildString {
+            appendLine(if (playing) "BERJALAN (uid aplikasi live = $liveUid)" else "Tidak berjalan")
+            appendLine("Headset: ${if (hs != null) "${hs.productName} [${Hw.nama(hs.type)}]" else "TIDAK terpasang"}")
+            if (Build.VERSION.SDK_INT >= 33) {
+                appendLine("Master Rec -> hanya aplikasi live (uid $liveUid)")
+            } else {
+                val pa = presetAktif
+                appendLine("Master Rec -> semua perekam berpreset: " +
+                    (if (pa.isEmpty()) "-" else pa.joinToString(", ") { Hw.namaSumber(it) }) +
+                    " (Android 12: tidak bisa per-UID)")
+                val al = am?.let { deteksiPreset(it, liveUid) }
+                if (playing && al != null) {
+                    appendLine("  Aplikasi live merekam dgn preset ${Hw.namaSumber(al)}" +
+                        if (al in pa) " (cocok)" else " (BEDA -> Stop lalu Mulai, atau pilih preset manual)")
+                }
+            }
+            appendLine("  Input 1 internal: semua aplikasi kecuali aplikasi live")
+            appendLine("  Input 2 mic     : $micState")
+            appendLine("  Level mic (puncak 1 dtk): $micPeak / 32767" +
+                if (micSilenced) "  <- DIBISUKAN SISTEM (aplikasi lain merekam?)" else "")
+            if (am != null) {
+                appendLine("Rekaman aktif (semua aplikasi):")
+                val ar = runCatching { am.activeRecordingConfigurations }.getOrNull().orEmpty()
+                if (ar.isEmpty()) appendLine("  (tidak ada)")
+                for (rc in ar) {
+                    val u = runCatching { rc.javaClass.getMethod("getClientUid").invoke(rc) as Int }.getOrNull()
+                    val sil = if (Build.VERSION.SDK_INT >= 29) runCatching { rc.isClientSilenced }.getOrDefault(false) else false
+                    appendLine("  uid=${u ?: "?"}${if (u != null && u == liveUid) " (aplikasi live)" else ""} " +
+                        "sumber=${Hw.namaSumber(rc.clientAudioSource)} dibisukan=$sil " +
+                        "perangkat=${rc.audioDevice?.productName ?: "-"}")
+                }
+                if (playing) {
+                    val live = ar.firstOrNull { rc ->
+                        liveUid >= 10000 &&
+                            runCatching { rc.javaClass.getMethod("getClientUid").invoke(rc) as Int }.getOrNull() == liveUid
+                    }
+                    when {
+                        live == null ->
+                            appendLine("  => aplikasi live belum merekam (atau uid-nya tak terbaca). Mulai sesi live lalu cek lagi.")
+                        live.audioDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_MIC ->
+                            appendLine("  => aplikasi live MEMEGANG MIC ASLI (preset ${Hw.namaSumber(live.clientAudioSource)} " +
+                                "tidak dialihkan ke Master Rec). Kemungkinan itu yang membisukan mic kita.")
+                        else ->
+                            appendLine("  => rekaman aplikasi live dialihkan (perangkat: ${live.audioDevice?.productName ?: "-"})")
+                    }
+                }
+                appendLine("Perangkat terdeteksi:")
+                for (d in am.getDevices(AudioManager.GET_DEVICES_ALL)) {
+                    appendLine("  ${if (d.isSource) "MASUK " else "KELUAR"} id=${d.id} tipe=${d.type} ${d.productName} [${Hw.nama(d.type)}] alamat=${Hw.alamat(d).ifEmpty { "-" }}")
+                }
+            }
+            appendLine("Master Monitor:")
+            appendLine("  suara aplikasi live  : $monState")
+            appendLine("  internal + mic (realtime, = isi Master Rec): $feedState")
+        }
     }
 
-    private fun startMix(data: Parcel): String = synchronized(cmdLock) {
+    private fun startMix(data: Parcel): String {
         val log = StringBuilder()
         log.appendLine("uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT} ${Build.MANUFACTURER} ${Build.MODEL}")
-        if (Process.myUid() != 0) {
-            log.appendLine("GAGAL ROOT: service berjalan bukan UID 0.")
-            log.appendLine("Jalankan Shizuku menggunakan backend Root Magisk, lalu sambungkan DBX lagi.")
-            return log.toString()
+        if (playing) {
+            return "Sudah berjalan. Tekan Stop dulu."
         }
-        if (playing) return "Sudah berjalan. Tekan Stop dulu."
-
-        // bersihkan sisa percobaan sebelumnya
-        runCatching { thread?.join(500) }
-        teardown()
-
-        var micId = 0
-        var pInt = 100
-        var pMic = 100
-        var bcUid = -1
-        var pLim = 1
-        var micOn = true
-        var allUsage = true
-        var capMode = 0
-        var micMode = 0
-        var monDev = 0
-        var monPct = 50
-        var appUid = -1
-        appMic = null
-        if (data.dataAvail() >= 48) {
-            micId = data.readInt()
-            pInt = data.readInt()
-            pMic = data.readInt()
-            bcUid = data.readInt()
-            pLim = data.readInt()
-            micOn = data.readInt() != 0
-            allUsage = data.readInt() != 0
-            capMode = data.readInt()
-            micMode = data.readInt()
-            monDev = data.readInt()
-            monPct = data.readInt()
-            appUid = data.readInt()
+        if (data.dataAvail() < 20) {
+            return "Parameter tidak lengkap (butuh 5 angka)."
         }
-        volMon = monPct.coerceIn(0, 300) / 100f
+        val mode = if (data.readInt() == Hw.MIC_PHONE) Hw.MIC_PHONE else Hw.MIC_HEADSET
+        val uid = data.readInt()
+        val pInt = data.readInt()
+        val pMic = data.readInt()
+        val pMon = data.readInt()
+        val pPreset = if (data.dataAvail() >= 4) data.readInt() else 0
+        micIdx = if (data.dataAvail() >= 4) data.readInt().coerceAtLeast(0) else 0
+        micMode = mode
         volInt = pInt.coerceIn(0, 400) / 100f
         volMic = pMic.coerceIn(0, 400) / 100f
-        limOn = pLim != 0
-        lastMsg = ""
-        for (a in lv) a.set(0)
-        grMin.set(1000)
-        cUnder.set(0); cIntEmpty.set(0); cMicEmpty.set(0)
-        cDrop.set(0); cFailInt.set(0); cFailMic.set(0)
-        cBlkInt.set(0); cZeroInt.set(0); cBlkMic.set(0); cZeroMic.set(0); cMonitorDrop.set(0); cVirtualDrop.set(0)
-        cFailReturn.set(0); cBlkReturn.set(0); cZeroReturn.set(0); cReturnEmpty.set(0)
+        volMon = pMon.coerceIn(0, 400) / 100f
+
+        val selfUid = Process.myUid()
+        if (uid < 10000) {
+            return "Aplikasi live belum dipilih / uid tidak valid ($uid)."
+        }
+        if (uid == selfUid) {
+            return "Aplikasi live tidak boleh sama dengan proses Shizuku (uid $uid)."
+        }
+        if (Build.VERSION.SDK_INT < 29) {
+            return "Butuh Android 10 ke atas (AudioPolicy). HP ini API ${Build.VERSION.SDK_INT}."
+        }
+        val api33 = Build.VERSION.SDK_INT >= 33
+        liveUid = uid
 
         fun step(name: String, block: () -> Unit): Boolean {
             return try {
@@ -859,26 +521,12 @@ class ProbeService(private val ctx: Context?) : Binder() {
             }
         }
 
-        fun batal(): String {
-            teardown()
-            return log.toString()
-        }
-
         val c = ctx
         if (c == null) {
             log.appendLine("GAGAL  context -> Shizuku tidak memberi Context ke service")
             return log.toString()
         }
         val audio = c.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        if (monDev == 0) {
-            val autoMonitor = pilihMonitorOtomatis(audio)
-            if (autoMonitor == null) {
-                log.appendLine("GAGAL monitor: tidak ada perangkat keluaran fisik. Jalur LOOP_BACK eksklusif tidak boleh berjalan tanpa monitor.")
-                return batal()
-            }
-            monDev = autoMonitor.id
-            log.appendLine("Monitor otomatis dipilih: ${autoMonitor.productName} (device #${autoMonitor.id}).")
-        }
 
         val ruleCls = Class.forName("android.media.audiopolicy.AudioMixingRule")
         val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
@@ -887,447 +535,435 @@ class ProbeService(private val ctx: Context?) : Binder() {
         val polCls = Class.forName("android.media.audiopolicy.AudioPolicy")
         val polBuilderCls = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
         val intT = Int::class.javaPrimitiveType
+        val anyT = Any::class.java
 
-        var rule: Any? = null
-        var returnMix: Any? = null
+        val matchUid = ruleCls.getField("RULE_MATCH_UID").getInt(null)
+        val roleInjector = if (api33) ruleCls.getField("MIX_ROLE_INJECTOR").getInt(null) else -1
+        val rolePlayers = if (api33) ruleCls.getField("MIX_ROLE_PLAYERS").getInt(null) else -1
+        val loopBack = mixCls.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
+        val setRole = if (api33) ruleBuilderCls.getMethod("setTargetMixRole", intT) else null
+        val addMixRule = ruleBuilderCls.getMethod("addMixRule", intT, anyT)
+        val excludeMixRule = ruleBuilderCls.getMethod("excludeMixRule", intT, anyT)
 
-        if (!step("1. aturan: alihkan rekaman MIC/CAMCORDER/dll ke master") {
-                val setPreset = AudioAttributes.Builder::class.java.getMethod("setCapturePreset", intT)
+        fun makeMix(rule: Any?, fmt: AudioFormat, flag: Int): Any? {
+            val mb = mixBuilderCls.getConstructor(ruleCls).newInstance(rule)
+            mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(mb, fmt)
+            mixBuilderCls.getMethod("setRouteFlags", intT).invoke(mb, flag)
+            return mixBuilderCls.getMethod("build").invoke(mb)
+        }
+
+        // ---- MASTER REC: injektor ke "mic" ----
+        // Android 13+ : cocok HANYA untuk uid aplikasi live (tanpa aturan preset: di native
+        //               kriteria perekam bersifat ATAU, preset akan membuka ke semua aplikasi).
+        // Android 10-12: peran injektor belum ada dan aturan UID hanya berlaku untuk pemutar,
+        //               jadi satu-satunya kunci yang tersedia adalah preset rekam.
+        // Uji tiap preset sendiri-sendiri: daftar gabungan pernah ditolak sistem (register kode -1),
+        // jadi hanya preset yang DITERIMA sistem yang dipasang. null = diterima, selain itu = alasan.
+        fun probePreset(pr: Int): String? {
+            var pol: Any? = null
+            var terdaftar = false
+            return try {
                 val rb = ruleBuilderCls.getConstructor().newInstance()
-                val addRule = ruleBuilderCls.getMethod("addRule", AudioAttributes::class.java, intT)
-                val capRule = ruleCls.getField("RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET").getInt(null)
-                // UID aplikasi DBX dikecualikan di bawah, sehingga preset VOICE_PERFORMANCE
-                // (10) juga bisa dialihkan untuk aplikasi siaran tanpa menangkap mic DBX sendiri.
-                val presets = if (Build.VERSION.SDK_INT >= 29) intArrayOf(0, 1, 5, 6, 7, 9, 10)
-                else intArrayOf(1, 5, 6, 7, 9)
-                val dipakai = StringBuilder()
-                for (p in presets) {
-                    try {
-                        val b = AudioAttributes.Builder()
-                        setPreset.invoke(b, p)
-                        addRule.invoke(rb, b.build(), capRule)
-                        dipakai.append(p).append(' ')
-                    } catch (e: Throwable) {
-                        log.appendLine("       preset $p ditolak: ${unwrap(e)}")
-                    }
-                }
-                if (dipakai.isEmpty()) throw IllegalStateException("tidak ada preset yang diterima")
-                if (appUid >= 0) {
-                    val uidRule = ruleCls.getField("RULE_MATCH_UID").getInt(null)
-                    val exclude = ruleBuilderCls.getMethod("excludeMixRule", intT, Any::class.java)
-                    exclude.invoke(rb, uidRule, Integer.valueOf(appUid))
-                    log.appendLine("       UID aplikasi DBX ($appUid) dikecualikan dari capture fisik untuk mencegah feedback mic.")
-                }
-                log.appendLine("       preset dialihkan: $dipakai")
-                rule = ruleBuilderCls.getMethod("build").invoke(rb)
-            }) return batal()
-
-        if (!step("2. mix loopback stereo 48 kHz (jalur masuk ke mic)") {
+                val presetRule = ruleCls.getField("RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET").getInt(null)
+                ruleBuilderCls.getMethod("addRule", AudioAttributes::class.java, intT)
+                    .invoke(rb, presetAttr(pr), presetRule)
+                val rule = ruleBuilderCls.getMethod("build").invoke(rb)
                 val fmt = AudioFormat.Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setSampleRate(SR)
                     .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
                     .build()
-                val mb = mixBuilderCls.getConstructor(ruleCls).newInstance(rule)
-                mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(mb, fmt)
-                val loop = mixCls.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
-                mixBuilderCls.getMethod("setRouteFlags", intT).invoke(mb, loop)
-                mix = mixBuilderCls.getMethod("build").invoke(mb)
-            }) return batal()
+                val mix = makeMix(rule, fmt, loopBack)
+                val pb = polBuilderCls.getConstructor(Context::class.java).newInstance(c)
+                polBuilderCls.getMethod("addMix", mixCls).invoke(pb, mix)
+                pol = polBuilderCls.getMethod("build").invoke(pb)
+                val rc = AudioManager::class.java.getMethod("registerAudioPolicy", polCls).invoke(audio, pol) as Int
+                if (rc == 0) terdaftar = true
+                if (rc != 0) "kode $rc" else null
+            } catch (e: Throwable) {
+                unwrap(e).message ?: "error"
+            } finally {
+                if (terdaftar && pol != null) {
+                    runCatching {
+                        AudioManager::class.java.getMethod("unregisterAudioPolicy", polCls).invoke(audio, pol)
+                    }
+                }
+            }
+        }
 
-        fun bangunCap(usages: IntArray, excl: List<Int>) {
+        val diminta: IntArray = if (api33) IntArray(0) else pilihPreset(audio, uid, pPreset, log)
+        val presetList: IntArray = if (api33 || diminta.size <= 1) diminta else {
+            val ok = ArrayList<Int>()
+            for (pr in diminta) {
+                val alasan = probePreset(pr)
+                if (alasan == null) {
+                    ok.add(pr)
+                } else {
+                    log.appendLine("       uji preset ${Hw.namaSumber(pr)}: DITOLAK sistem ($alasan) -> dilewati")
+                }
+            }
+            log.appendLine("       uji preset: diterima = ${ok.joinToString(", ") { Hw.namaSumber(it) }.ifEmpty { "(tidak ada)" }}")
+            if (ok.isEmpty()) diminta else ok.toIntArray()
+        }
+        presetAktif = presetList
+        micCands = intArrayOf(10, 6, 5, 1, 9).filter { it !in presetList }.toIntArray()
+        val judul1 = if (api33) "1. Master Rec: suntik ke input HANYA aplikasi live (uid $uid)"
+        else "1. Master Rec: suntik ke input berpreset ${presetList.joinToString(", ") { Hw.namaSumber(it) }}"
+        if (!step(judul1) {
+                val rb = ruleBuilderCls.getConstructor().newInstance()
+                if (api33) {
+                    setRole!!.invoke(rb, roleInjector)
+                    addMixRule.invoke(rb, matchUid, uid)
+                } else {
+                    val presetRule = ruleCls.getField("RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET").getInt(null)
+                    val addRule = ruleBuilderCls.getMethod("addRule", AudioAttributes::class.java, intT)
+                    for (pr in presetList) addRule.invoke(rb, presetAttr(pr), presetRule)
+                    log.appendLine("       Android ${Build.VERSION.RELEASE}: aplikasi lain yang merekam dgn preset sama " +
+                        "ikut menerima Master Rec selama berjalan.")
+                    log.appendLine("       mic internal service dipindah ke ${Hw.namaSumber(micCands.first())} (cadangan: ${micCands.drop(1).joinToString(", ") { Hw.namaSumber(it) }}) supaya tidak masuk loop.")
+                }
+                val rule = ruleBuilderCls.getMethod("build").invoke(rb)
+                val fmt = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(SR)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                    .build()
+                recMix = makeMix(rule, fmt, loopBack)
+            }) return log.toString()
+
+        // ---- Input 1 Master Rec: audio internal, KECUALI aplikasi live dan service ini ----
+        // (diputar ulang ke headset lewat MonitorFeed di thread Master Rec)
+        step("2. Input 1 internal (MEDIA, GAME) tanpa aplikasi live") {
             val rb = ruleBuilderCls.getConstructor().newInstance()
             val addRule = ruleBuilderCls.getMethod("addRule", AudioAttributes::class.java, intT)
             val usageRule = ruleCls.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null)
-            var n = 0
-            for (u in usages) {
-                try {
-                    addRule.invoke(rb, AudioAttributes.Builder().setUsage(u).build(), usageRule)
-                    n++
-                } catch (e: Throwable) {
-                    log.appendLine("       usage $u ditolak: ${unwrap(e)}")
-                }
+            for (u in intArrayOf(AudioAttributes.USAGE_MEDIA, AudioAttributes.USAGE_GAME)) {
+                addRule.invoke(rb, AudioAttributes.Builder().setUsage(u).build(), usageRule)
             }
-            if (n == 0) throw IllegalStateException("tidak ada usage yang diterima")
-            if (excl.isNotEmpty()) {
-                val ex = ruleBuilderCls.getMethod("excludeMixRule", intT, Any::class.java)
-                val uidRule = ruleCls.getField("RULE_MATCH_UID").getInt(null)
-                for (u in excl) ex.invoke(rb, uidRule, Integer.valueOf(u))
-            }
-            val capRule = ruleBuilderCls.getMethod("build").invoke(rb)
+            excludeMixRule.invoke(rb, matchUid, uid)     // suara aplikasi live TIDAK masuk Master Rec
+            excludeMixRule.invoke(rb, matchUid, selfUid) // suara monitor kita sendiri TIDAK masuk lagi
+            val rule = ruleBuilderCls.getMethod("build").invoke(rb)
             val fmt = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(SR)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                 .build()
-            val mb = mixBuilderCls.getConstructor(ruleCls).newInstance(capRule)
-            mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(mb, fmt)
-            val loopback = mixCls.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
-            log.appendLine("       flag rute = $loopback (LOOP_BACK eksklusif; suara sumber dialihkan ke jalur virtual)")
-            mixBuilderCls.getMethod("setRouteFlags", intT).invoke(mb, loopback)
-            capMix = mixBuilderCls.getMethod("build").invoke(mb)
+            // LOOP_BACK biasa (bukan RENDER): internal dicuri dari jalur normal lalu diputar ulang
+            // lewat Master Monitor bersama mic, jadi tidak terdengar dobel dan monitor = isi Master Rec
+            log.appendLine("       flag rute = $loopBack (LOOP_BACK: internal terdengar lewat Master Monitor)")
+            capMix = makeMix(rule, fmt, loopBack)
         }
 
-        // Jalur balik aplikasi broadcast dibuat terpisah dari Input 1.
-        // UID broadcast hanya ditangkap untuk monitor; tidak pernah dicampur ke master.
-        if (capMode == 0 && bcUid >= 0) {
-            step("2c. siapkan jalur balik broadcast khusus monitor (UID $bcUid)") {
-                val rb = ruleBuilderCls.getConstructor().newInstance()
-                val uidRule = ruleCls.getField("RULE_MATCH_UID").getInt(null)
-                val addUidRule = ruleBuilderCls.getMethod("addRule", intT, intT)
-                addUidRule.invoke(rb, bcUid, uidRule)
-                val uidCaptureRule = ruleBuilderCls.getMethod("build").invoke(rb)
-                val fmt = AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(SR)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .build()
-                val mb = mixBuilderCls.getConstructor(ruleCls).newInstance(uidCaptureRule)
-                mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(mb, fmt)
-                val loopback = mixCls.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
-                mixBuilderCls.getMethod("setRouteFlags", intT).invoke(mb, loopback)
-                returnMix = mixBuilderCls.getMethod("build").invoke(mb)
-                log.appendLine("       UID broadcast dipisah: MONITOR-ONLY; tidak masuk Input 1/master.")
-            }
+        // ---- MASTER MONITOR (bagian 1): output aplikasi live, dicuri dari jalur normal (LOOP_BACK); internal + mic menyusul lewat MonitorFeed ----
+        step("3. Master Monitor: tangkap output aplikasi live (uid $uid)") {
+            val rb = ruleBuilderCls.getConstructor().newInstance()
+            setRole?.invoke(rb, rolePlayers)
+            addMixRule.invoke(rb, matchUid, uid)
+            val rule = ruleBuilderCls.getMethod("build").invoke(rb)
+            val fmt = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(SR)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .build()
+            // sengaja LOOP_BACK biasa (bukan RENDER): suaranya TIDAK keluar dua kali, hanya lewat monitor
+            monMix = makeMix(rule, fmt, loopBack)
         }
 
-        var okCap = capMode == 1 // mode Submix: tidak perlu mix tangkap
-        if (capMode == 0 && allUsage) {
-            // uid proses ini ikut dikecualikan supaya nada suntikan kita sendiri tidak tertangkap lagi
-            val ex = mutableListOf(Process.myUid())
-            if (bcUid >= 0) ex.add(bcUid)
-            okCap = step("2b. mix tangkap SEMUA jenis suara (uid dikecualikan: $ex)") {
-                bangunCap(
-                    intArrayOf(
-                        AudioAttributes.USAGE_UNKNOWN,
-                        AudioAttributes.USAGE_MEDIA,
-                        AudioAttributes.USAGE_VOICE_COMMUNICATION,
-                        AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE,
-                        AudioAttributes.USAGE_GAME,
-                        AudioAttributes.USAGE_ASSISTANT
-                    ),
-                    ex
-                )
-            }
-        }
-        if (!okCap) {
-            // uid proses ini dikecualikan supaya monitor / nada suntikan kita tidak tertangkap lagi
-            val ex = mutableListOf(Process.myUid())
-            if (bcUid >= 0) ex.add(bcUid)
-            okCap = step("2b. mix tangkap MEDIA + GAME (uid dikecualikan: $ex)") {
-                bangunCap(intArrayOf(AudioAttributes.USAGE_MEDIA, AudioAttributes.USAGE_GAME), ex)
-            }
-        }
-        if (!okCap && monDev == 0) {
-            val ex = if (bcUid >= 0) listOf(bcUid) else emptyList()
-            okCap = step("2b. mix tangkap MEDIA + GAME tanpa mengecualikan uid sendiri") {
-                bangunCap(intArrayOf(AudioAttributes.USAGE_MEDIA, AudioAttributes.USAGE_GAME), ex)
-            }
-        }
-        if (!okCap && bcUid >= 0) {
-            log.appendLine("BERHENTI: aplikasi siaran tidak bisa dikecualikan, maka mix tidak dijalankan.")
-            return batal()
-        }
-        if (capMode == 0 && !okCap) {
-            log.appendLine("BERHENTI: jalur capture internal tidak berhasil dibuat. Tidak melanjutkan dengan master yang hanya berisi mic.")
-            return batal()
-        }
-
-        if (!step("3. buat AudioPolicy") {
+        if (!step("4. buat AudioPolicy") {
                 val pb = polBuilderCls.getConstructor(Context::class.java).newInstance(c)
                 val addMix = polBuilderCls.getMethod("addMix", mixCls)
-                addMix.invoke(pb, mix)
+                addMix.invoke(pb, recMix)
                 if (capMix != null) addMix.invoke(pb, capMix)
-                if (returnMix != null) addMix.invoke(pb, returnMix)
+                if (monMix != null) addMix.invoke(pb, monMix)
                 policy = polBuilderCls.getMethod("build").invoke(pb)
-            }) return batal()
+            }) return log.toString()
 
-        if (!step("4. registerAudioPolicy (butuh MODIFY_AUDIO_ROUTING)") {
+        if (!step("5. registerAudioPolicy (butuh MODIFY_AUDIO_ROUTING)") {
                 val reg = AudioManager::class.java.getMethod("registerAudioPolicy", polCls)
                 val rc = reg.invoke(audio, policy) as Int
                 log.appendLine("       hasil register = $rc (0 = sukses)")
                 if (rc != 0) throw IllegalStateException("register gagal, kode $rc")
-            }) {
-            policy = null // belum terdaftar, tidak perlu unregister
-            return batal()
-        }
+            }) return log.toString()
 
-        if (!step("5. buat AudioTrack sumber (suntik ke mic)") {
-                val t = polCls.getMethod("createAudioTrackSource", mixCls).invoke(policy, mix) as? AudioTrack
+        if (!step("6. AudioTrack Master Rec (suntik ke aplikasi live)") {
+                val t = polCls.getMethod("createAudioTrackSource", mixCls).invoke(policy, recMix) as? AudioTrack
                     ?: throw IllegalStateException("createAudioTrackSource mengembalikan null")
-                val minFrames = AudioTrack.getMinBufferSize(
-                    SR, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
-                ) / 4
-                val sebelum = t.bufferSizeInFrames
-                val target = maxOf(FRAMES * 4, minFrames)
-                if (sebelum > target) runCatching { t.setBufferSizeInFrames(target) }
-                track = t
+                recTrack = t
                 t.play()
-                trackBuf = t.bufferSizeInFrames
-                log.appendLine(
-                    "       buffer track: $sebelum -> $trackBuf frame (${trackBuf * 1000 / SR} ms)"
-                )
-            }) return batal()
+            }) {
+            runCatching { unregister(audio) }
+            return log.toString()
+        }
 
-        var ringI: ShortRing? = null
-        if (capMix != null) {
-            step("5b. sink rekam audio internal (Input 1)") {
-                val rec = polCls.getMethod("createAudioRecordSink", mixCls).invoke(policy, capMix) as? AudioRecord
+        fun sink(mix: Any?, nama: String): SinkCap? {
+            if (mix == null) return null
+            var out: SinkCap? = null
+            step(nama) {
+                val rec = polCls.getMethod("createAudioRecordSink", mixCls).invoke(policy, mix) as? AudioRecord
                     ?: throw IllegalStateException("createAudioRecordSink mengembalikan null")
-                try {
-                    rec.startRecording()
-                    if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                        throw IllegalStateException("startRecording sink tidak berjalan")
-                    }
-                } catch (e: Throwable) {
+                rec.startRecording()
+                if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                     runCatching { rec.release() }
-                    throw e
+                    throw IllegalStateException("startRecording sink tidak berjalan")
                 }
-                log.appendLine("       buffer sink: ${rec.bufferSizeInFrames} frame")
-                val r = ShortRing(FRAMES * 2 * 16)
-                ringI = r
-                capInt = CaptureThread("internal", rec, r, FRAMES * 2, cFailInt, cDrop, cBlkInt, cZeroInt) { fail(it); playing = false }
+                out = SinkCap(rec)
             }
+            return out
         }
 
-        var ringReturn: ShortRing? = null
-        if (returnMix != null) {
-            try {
-                val rec = polCls.getMethod("createAudioRecordSink", mixCls).invoke(policy, returnMix) as? AudioRecord
-                    ?: throw IllegalStateException("sink audio balik broadcast mengembalikan null")
-                try {
-                    rec.startRecording()
-                    if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                        throw IllegalStateException("sink audio balik broadcast tidak mulai merekam")
-                    }
-                } catch (e: Throwable) {
-                    runCatching { rec.release() }
-                    throw e
-                }
-                val r = ShortRing(FRAMES * 2 * 16)
-                ringReturn = r
-                capReturn = CaptureThread("broadcast-monitor", rec, r, FRAMES * 2,
-                    cFailReturn, cDrop, cBlkReturn, cZeroReturn) { fail(it) }
-                log.appendLine("OK     Audio balik broadcast siap: jalur monitor saja.")
-            } catch (e: Throwable) {
-                log.appendLine("TIDAK TERSEDIA audio balik broadcast -> ${unwrap(e)}")
-                log.appendLine("       Master dan siaran tetap berjalan; monitor hanya berisi hasil DBX.")
-            }
-        }
+        val capF = sink(capMix, "7a. sink internal")
+        val monF = sink(monMix, "7b. sink monitor")
+        val tRec = recTrack!!
 
-        if (capMode == 1) {
-            step("5b. rekam REMOTE_SUBMIX (Input 1: semua suara keluaran, cara DbxComp)") {
-                val rec = openSubmix(log)
-                log.appendLine("       buffer submix: ${rec.bufferSizeInFrames} frame")
-                val r = ShortRing(FRAMES * 2 * 16)
-                ringI = r
-                capInt = CaptureThread("internal", rec, r, FRAMES * 2, cFailInt, cDrop, cBlkInt, cZeroInt) { fail(it); playing = false }
-            }
-            if (bcUid >= 0) {
-                log.appendLine("PERHATIAN: mode Submix tidak bisa mengecualikan aplikasi siaran; suaranya bisa ikut masuk master.")
-            }
-        }
-
-        // Input 2 (mic) dibuat setelah policy aktif; gagal = senyap, tidak membatalkan semuanya
-        var ringM: ShortRing? = null
-        if (!micOn) {
-            log.appendLine("--     Input 2 (mic) DIMATIKAN (mode uji): master hanya berisi Input 1")
-        } else if (micMode == 0) {
-            val r = ShortRing(FRAMES * 16)
-            ringM = r
-            appMic = r
-            log.appendLine("OK     Input 2 (mic): menunggu kiriman dari aplikasi (mic diambil di aplikasi ini)")
-        } else {
-            try {
-                val rec = openMicBest(micId, audio, log)
-                val r = ShortRing(FRAMES * 16)
-                ringM = r
-                capMic = CaptureThread("mic", rec, r, FRAMES, cFailMic, cDrop, cBlkMic, cZeroMic) { fail(it); playing = false }
-                log.appendLine("OK     Input 2 (mic): ${if (micId == 0) "mic default" else "#$micId"}")
-            } catch (e: Throwable) {
-                log.appendLine("GAGAL  Input 2 (mic) -> ${unwrap(e)}  (diganti senyap)")
-            }
-        }
-
-        try {
-            monitor = openMonitor(audio, monDev, log)
-            log.appendLine("OK     Monitor: gabungan master DBX + audio balik broadcast (jika capture diizinkan), volume ${monPct}%.")
-        } catch (e: Throwable) {
-            log.appendLine("GAGAL  Monitor -> ${unwrap(e)}")
-            return batal()
-        }
-
-        val t = track!!
-        val vw = TrackWriter(t, cVirtualDrop) { fail(it); playing = false }
-        virtualWriter = vw
-        val fi = ringI?.let { Feeder(it, FRAMES * 2) }
-        val fm = ringM?.let { Feeder(it, FRAMES, primeBlocks = 2) }
-        val fr = ringReturn?.let { Feeder(it, FRAMES * 2) }
         playing = true
-        vw.start()
-        capInt?.start()
-        capMic?.start()
-        capReturn?.start()
-        thread = Thread { mixLoop(t, vw, fi, fm, fr) }.also { it.start() }
+        micState = "-"
+        monState = if (monF == null) "TIDAK AKTIF (mix gagal)" else "menunggu headset"
+        feedState = "menunggu headset"
 
-        log.appendLine("OK     6. MASTER stereo berjalan: Input 1 internal ${pInt}% + Input 2 mic ${pMic}%" +
-            if (limOn) ", limiter AKTIF" else ", limiter mati")
-        if (bcUid >= 0 && capMode == 0) {
-            log.appendLine("OK     Isolasi broadcast: audio balik diarahkan ke monitor saja; master/virtual mic tidak menerima audio balik.")
+        // ---- thread Master Rec: internal + mic -> aplikasi live; salinan yang sama -> Master Monitor ----
+        val gateSrc = micCands
+        recThread = Thread {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            val gate = MicGate(audio, gateSrc)
+            val feed = MonitorFeed(audio)
+            val bm = ShortArray(FRAMES)
+            val buf = ShortArray(FRAMES * 2)
+            val mon = ShortArray(FRAMES * 2)
+            var gi = volInt
+            var gm = volMic
+            var gv = volMon
+            var n = 0
+            try {
+                while (playing) {
+                    if (n++ % POLL == 0) {
+                        gate.update(micMode, micIdx)
+                        micState = gate.state
+                        feed.update()
+                        feedState = feed.state
+                    }
+                    val ok = capF?.fetch() ?: true
+                    gate.read(bm, FRAMES)
+                    if (n % POLL == 0) {
+                        micState = gate.state
+                        micPeak = gate.peak
+                        micSilenced = gate.silenced
+                    }
+                    val ib = capF?.buf
+                    val hs = feed.hasHeadset
+                    // volume berubah halus sepanjang blok supaya tidak berderak
+                    val di = (volInt - gi) / FRAMES
+                    val dm = (volMic - gm) / FRAMES
+                    val dv = (volMon - gv) / FRAMES
+                    for (i in 0 until FRAMES) {
+                        gi += di
+                        gm += dm
+                        gv += dv
+                        val m = bm[i] * gm
+                        val l = (if (ib != null) ib[2 * i] * gi else 0f) + m
+                        val r = (if (ib != null) ib[2 * i + 1] * gi else 0f) + m
+                        buf[2 * i] = clip16(l)
+                        buf[2 * i + 1] = clip16(r)
+                        if (hs) {
+                            // monitor headset: persis isi Master Rec x volume monitor
+                            mon[2 * i] = clip16(l * gv)
+                            mon[2 * i + 1] = clip16(r * gv)
+                        } else if (ib != null) {
+                            // tanpa headset: internal saja ke speaker, tanpa mic
+                            mon[2 * i] = ib[2 * i]
+                            mon[2 * i + 1] = ib[2 * i + 1]
+                        } else {
+                            mon[2 * i] = 0
+                            mon[2 * i + 1] = 0
+                        }
+                    }
+                    if (ok) feed.write(mon)
+                    val w = tRec.write(buf, 0, buf.size)
+                    if (w < 0) break
+                    if (!ok) Thread.sleep(5) // cegah putaran liar bila sink gagal baca
+                }
+            } finally {
+                gate.close()
+                feed.close()
+                capF?.close()
+                micState = "-"
+                micPeak = 0
+                micSilenced = false
+                feedState = "-"
+            }
+        }.also { it.start() }
+
+        // ---- thread Master Monitor: output aplikasi live -> headset (tidak ada sumber lain) ----
+        if (monF != null) {
+            monThread = Thread {
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                var track: AudioTrack? = null
+                var trackDev = -1
+                var gv = volMon
+                var n = 0
+                fun drop() {
+                    val t = track ?: return
+                    track = null
+                    runCatching { t.stop() }
+                    runCatching { t.release() }
+                }
+                try {
+                    while (playing) {
+                        if (n++ % POLL == 0) {
+                            val dev = Hw.outHeadset(audio)
+                            val want = dev?.id ?: -1
+                            if (want != trackDev || (dev != null && track == null)) {
+                                drop()
+                                trackDev = want
+                                if (dev == null) {
+                                    monState = "SENYAP (headset tidak terpasang)"
+                                } else {
+                                    try {
+                                        track = makeMonTrack(dev)
+                                        monState = "AKTIF -> ${dev.productName} [${Hw.nama(dev.type)}]"
+                                    } catch (e: Throwable) {
+                                        trackDev = -1 // coba lagi di pengecekan berikutnya
+                                        monState = "GAGAL buka headset: ${unwrap(e)}"
+                                    }
+                                }
+                            }
+                        }
+                        val ok = monF.fetch()
+                        val t = track
+                        if (!ok) {
+                            Thread.sleep(5)
+                        } else if (t != null) {
+                            val buf = monF.buf
+                            val dv = (volMon - gv) / FRAMES
+                            for (i in 0 until FRAMES) {
+                                gv += dv
+                                buf[2 * i] = clip16(buf[2 * i] * gv)
+                                buf[2 * i + 1] = clip16(buf[2 * i + 1] * gv)
+                            }
+                            if (t.write(buf, 0, buf.size) < 0) {
+                                drop()
+                                trackDev = -1 // headset lepas / track rusak -> bangun ulang
+                            }
+                        }
+                        // tanpa headset: blok tetap dibaca (dikuras) lalu dibuang = senyap
+                    }
+                } finally {
+                    drop()
+                    monF.close()
+                }
+            }.also { it.start() }
         }
+
+        log.appendLine("OK     8. Berjalan")
+        log.appendLine("       Master Rec  -> " +
+            (if (api33) "hanya uid $uid" else "preset ${presetList.joinToString("+") { Hw.namaSumber(it) }}") +
+            ": internal ${pInt}% + mic ${pMic}% " +
+            "(${if (mode == Hw.MIC_PHONE) "mic HP" else "mic headset"}, mute bila headset lepas)")
+        log.appendLine("       Master Monitor -> headset ${pMon}%: suara aplikasi live + internal + mic (realtime, = isi Master Rec)")
         log.appendLine()
-        log.appendLine("Sekarang buka aplikasi siaran / perekam dan mulai. Tekan Stop setelah selesai.")
+        log.appendLine("Buka / restart sesi live di aplikasi terpilih supaya input barunya terpakai.")
         return log.toString()
     }
 
-    private fun mixLoop(t: AudioTrack, virtual: TrackWriter, fi: Feeder?, fm: Feeder?, fr: Feeder?) {
-        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
-        val ibuf = ShortArray(FRAMES * 2)
-        val mbuf = ShortArray(FRAMES)
-        val rbuf = ShortArray(FRAMES * 2)
-        val out = ShortArray(FRAMES * 2)
-        val monBuf = ShortArray(FRAMES * 2)
-        val rel = (1.0 - exp(-1.0 / (0.2 * SR))).toFloat() // lepas ~200 ms
-        val minOp = IntBinaryOperator { x, y -> if (x < y) x else y }
-        val maxOp = IntBinaryOperator { x, y -> if (x > y) x else y }
-        var gi = volInt
-        var gm = volMic
-        var lim = 1f
-        var blk = 0
-        var baseUr = 0
-        var nextTick = 0L
-        try {
-            while (playing) {
-                if (fi == null || !fi.pull(ibuf, cIntEmpty, cDrop)) java.util.Arrays.fill(ibuf, 0.toShort())
-                if (fm == null || !fm.pull(mbuf, cMicEmpty, cDrop)) java.util.Arrays.fill(mbuf, 0.toShort())
-                // Audio balik aplikasi siaran hanya dibaca untuk monitor; tidak menyentuh out/master.
-                if (fr == null || !fr.pull(rbuf, cReturnEmpty, cDrop)) java.util.Arrays.fill(rbuf, 0.toShort())
-
-                val on = limOn
-                val di = (volInt - gi) / FRAMES // volume berubah halus sepanjang blok
-                val dm = (volMic - gm) / FRAMES
-                var p1 = 0f; var p1g = 0f; var p2 = 0f; var p2g = 0f
-                var pl = 0f; var pr = 0f; var gmin = 1f
-
-                for (i in 0 until FRAMES) {
-                    gi += di
-                    gm += dm
-                    val a = ibuf[2 * i].toFloat()
-                    val b = ibuf[2 * i + 1].toFloat()
-                    val m = mbuf[i].toFloat()
-                    val ia = a * gi
-                    val ib = b * gi
-                    val mm = m * gm
-                    p1 = max(p1, max(abs(a), abs(b)))
-                    p1g = max(p1g, max(abs(ia), abs(ib)))
-                    p2 = max(p2, abs(m))
-                    p2g = max(p2g, abs(mm))
-                    var l = ia + mm
-                    var r = ib + mm
-                    if (on) {
-                        val pk = max(abs(l), abs(r))
-                        val need = if (pk > CEIL) CEIL / pk else 1f
-                        lim += (need - lim) * (if (need < lim) ATT else rel)
-                        l *= lim
-                        r *= lim
-                    } else {
-                        lim = 1f
-                    }
-                    if (lim < gmin) gmin = lim
-                    pl = max(pl, abs(l))
-                    pr = max(pr, abs(r))
-                    out[2 * i] = clip16(l)
-                    out[2 * i + 1] = clip16(r)
-                }
-
-                lv[0].accumulateAndGet(p1.toInt(), maxOp)
-                lv[1].accumulateAndGet(p1g.toInt(), maxOp)
-                lv[2].accumulateAndGet(p2.toInt(), maxOp)
-                lv[3].accumulateAndGet(p2g.toInt(), maxOp)
-                lv[4].accumulateAndGet(pl.toInt(), maxOp)
-                lv[5].accumulateAndGet(pr.toInt(), maxOp)
-                grMin.accumulateAndGet((gmin * 1000f).toInt(), minOp)
-
-                val mt = monitor
-                if (mt != null) {
-                    val gmon = volMon
-                    for (k in 0 until out.size) {
-                        val monitorMix = out[k].toFloat() + rbuf[k].toFloat()
-                        monBuf[k] = clip16(monitorMix * gmon)
-                    }
-                    mt.submit(monBuf)
-                }
-
-                virtual.submit(out)
-                blk++
-                if (blk == 25) baseUr = t.underrunCount
-                if (blk > 25) cUnder.set(t.underrunCount - baseUr)
-
-                // Mixer memakai clock blok 10 ms sendiri; writer virtual tidak boleh menahan monitor.
-                if (nextTick == 0L) nextTick = System.nanoTime()
-                nextTick += 10_000_000L
-                val waitNs = nextTick - System.nanoTime()
-                if (waitNs > 0) {
-                    java.util.concurrent.locks.LockSupport.parkNanos(waitNs)
-                } else if (waitNs < -30_000_000L) {
-                    nextTick = System.nanoTime()
-                }
+    /** Preset rekam yang sedang dipakai aplikasi [uid] (bila sedang merekam), atau null. */
+    private fun deteksiPreset(am: AudioManager, uid: Int): Int? {
+        if (uid < 10000) return null
+        val valid = intArrayOf(0, 1, 5, 6, 7, 9, 10)
+        val daftar = runCatching { am.activeRecordingConfigurations }.getOrNull() ?: return null
+        for (c in daftar) {
+            val cu = runCatching { c.javaClass.getMethod("getClientUid").invoke(c) as Int }.getOrNull() ?: continue
+            if (cu == uid) {
+                val s = runCatching { c.clientAudioSource }.getOrNull() ?: continue
+                if (s in valid) return s
             }
-        } catch (e: Throwable) {
-            fail("mixer berhenti: $e")
-        } finally {
-            playing = false
-            // berhenti sendiri (error) -> lepas policy supaya mic aplikasi lain kembali normal
-            teardown()
         }
+        return null
+    }
+
+    /** Android 12 ke bawah: tentukan preset rekam yang akan dialihkan ke Master Rec. */
+    private fun pilihPreset(am: AudioManager, uid: Int, pilihan: Int, log: StringBuilder): IntArray {
+        if (pilihan == -1) {
+            log.appendLine("       preset PAKSA: semua (DEFAULT, MIC, CAMCORDER, VOICE_RECOGNITION, VOICE_COMMUNICATION, UNPROCESSED)")
+            log.appendLine("       aplikasi apa pun yang merekam mic dgn preset itu ikut menerima Master Rec selama berjalan.")
+            return intArrayOf(0, 1, 5, 6, 7, 9)
+        }
+        if (pilihan != 0) {
+            log.appendLine("       preset manual: ${Hw.namaSumber(pilihan)}")
+            return intArrayOf(pilihan)
+        }
+        val d = deteksiPreset(am, uid)
+        if (d != null) {
+            log.appendLine("       preset terdeteksi dari aplikasi live: ${Hw.namaSumber(d)}")
+            return intArrayOf(d)
+        }
+        log.appendLine("       preset aplikasi live belum terdeteksi (belum merekam) -> cadangan: MIC, CAMCORDER, VOICE_RECOGNITION, DEFAULT")
+        log.appendLine("       TIP: bila live tidak mendengar mic, pilih preset manual (mis. VOICE_COMMUNICATION).")
+        return intArrayOf(1, 5, 6, 0)
+    }
+
+    private fun makeMonTrack(dev: AudioDeviceInfo): AudioTrack {
+        // USAGE_UNKNOWN: tidak cocok dengan aturan internal (MEDIA/GAME) -> tidak bisa jadi loop
+        val attr = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_UNKNOWN)
+            .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN)
+            .build()
+        val fmt = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(SR)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+            .build()
+        val minBuf = AudioTrack.getMinBufferSize(
+            SR, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
+        )
+        val t = AudioTrack.Builder()
+            .setAudioAttributes(attr)
+            .setAudioFormat(fmt)
+            .setBufferSizeInBytes(maxOf(minBuf, FRAMES * 4 * 4))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .build()
+        try {
+            if (t.state != AudioTrack.STATE_INITIALIZED) {
+                throw IllegalStateException("AudioTrack monitor tidak terinisialisasi")
+            }
+            // tegas: monitor hanya ke headset; bila tidak bisa dikunci, jangan diputar
+            if (!t.setPreferredDevice(dev)) {
+                throw IllegalStateException("tidak bisa mengunci ke ${dev.productName}")
+            }
+            t.play()
+        } catch (e: Throwable) {
+            runCatching { t.release() }
+            throw e
+        }
+        return t
     }
 
     private fun unregister(am: AudioManager?) {
         val p = policy ?: return
         val polCls = Class.forName("android.media.audiopolicy.AudioPolicy")
-        val a = am ?: ctx?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            ?: throw IllegalStateException("tidak ada AudioManager")
+        val a = am ?: ctx?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         AudioManager::class.java.getMethod("unregisterAudioPolicy", polCls).invoke(a, p)
     }
 
-    private fun teardown(): String = synchronized(tearLock) {
-        val am = ctx?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        capInt?.stopAndRelease()
-        capInt = null
-        capMic?.stopAndRelease()
-        capMic = null
-        capReturn?.stopAndRelease()
-        capReturn = null
-        val vw = virtualWriter
-        virtualWriter = null
-        if (vw != null) {
-            vw.stopAndRelease()
-        } else {
-            runCatching { track?.stop() }
-            runCatching { track?.release() }
-        }
-        track = null
-        monitor?.stopAndRelease()
-        monitor = null
-        var res = "tidak ada policy aktif."
-        if (policy != null) {
-            val r = runCatching { unregister(am) }
-            res = if (r.isSuccess) "policy dilepas."
-            else "unregister gagal: ${r.exceptionOrNull()?.let { unwrap(it) }}"
-        }
-        policy = null
-        mix = null
-        capMix = null
-        appMic = null
-        return res
-    }
-
-    private fun stopMix(): String = synchronized(cmdLock) {
+    private fun stopMix(): String {
         playing = false
-        runCatching { thread?.join(3000) }
-        val res = teardown()
-        thread = null
-        lastMsg = ""
+        runCatching { recThread?.join(1000) }
+        runCatching { monThread?.join(1000) }
+        runCatching { recTrack?.stop() }
+        runCatching { recTrack?.release() }
+        val r = runCatching { unregister(null) }
+        recTrack = null
+        recThread = null
+        monThread = null
+        val res = if (r.isSuccess) "policy dilepas." else "unregister gagal: ${r.exceptionOrNull()?.let { unwrap(it) }}"
+        policy = null
+        recMix = null
+        capMix = null
+        monMix = null
+        liveUid = -1
+        presetAktif = IntArray(0)
+        micState = "-"
+        monState = "-"
+        feedState = "-"
         return "Berhenti, $res"
     }
 }
