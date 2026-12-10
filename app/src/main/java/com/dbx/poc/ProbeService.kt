@@ -95,14 +95,18 @@ private class CaptureThread(
  * Tidak memangkas buffer pada ambang terlalu rendah; itu sebelumnya membuat audio
  * terpotong ketika variasi jadwal AudioRecord/AudioTrack hanya beberapa milidetik.
  */
-private class Feeder(private val ring: ShortRing, private val need: Int) {
+private class Feeder(
+    private val ring: ShortRing,
+    private val need: Int,
+    private val primeBlocks: Int = 3
+) {
     private var primed = false
 
     fun pull(dst: ShortArray, kosong: AtomicInteger, buang: AtomicInteger): Boolean {
         var av = ring.available()
         if (!primed) {
             // Jangan menahan mixer saat mic belum mulai mengirim data.
-            if (av < need * 3) {
+            if (av < need * primeBlocks) {
                 kosong.incrementAndGet()
                 return false
             }
@@ -140,7 +144,7 @@ private class MonitorWriter(
     private val dropped: AtomicInteger,
     private val onError: (String) -> Unit
 ) {
-    private val queue = ShortRing(FRAMES * 2 * 16)
+    private val queue = ShortRing(FRAMES * 2 * 8)
     @Volatile private var alive = true
     private val block = ShortArray(FRAMES * 2)
     private val worker = Thread({ loop() }, "dbx-monitor")
@@ -160,8 +164,8 @@ private class MonitorWriter(
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
         while (alive) {
             val queued = queue.available()
-            if (queued >= block.size * 12) {
-                val trim = ((queued - block.size * 8) / block.size) * block.size
+            if (queued >= block.size * 6) {
+                val trim = ((queued - block.size * 3) / block.size) * block.size
                 if (trim > 0) {
                     queue.drop(trim)
                     dropped.incrementAndGet()
@@ -688,7 +692,7 @@ class ProbeService(private val ctx: Context?) : Binder() {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                     .build()
             )
-            .setBufferSizeInBytes(maxOf(minBuf, FRAMES * 2 * 2 * 8))
+            .setBufferSizeInBytes(maxOf(minBuf, FRAMES * 2 * 2 * 4))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
@@ -1157,7 +1161,7 @@ class ProbeService(private val ctx: Context?) : Binder() {
         val vw = TrackWriter(t, cVirtualDrop) { fail(it); playing = false }
         virtualWriter = vw
         val fi = ringI?.let { Feeder(it, FRAMES * 2) }
-        val fm = ringM?.let { Feeder(it, FRAMES) }
+        val fm = ringM?.let { Feeder(it, FRAMES, primeBlocks = 2) }
         val fr = ringReturn?.let { Feeder(it, FRAMES * 2) }
         playing = true
         vw.start()

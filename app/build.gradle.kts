@@ -11,8 +11,8 @@ android {
         applicationId = "com.dbx.poc"
         minSdk = 26
         targetSdk = 33
-        versionCode = 14
-        versionName = "0.14-mic-coexist"
+        versionCode = 15
+        versionName = "0.15-mic-latency"
     }
 
     compileOptions {
